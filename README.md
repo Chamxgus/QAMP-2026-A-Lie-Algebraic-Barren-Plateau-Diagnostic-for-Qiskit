@@ -1,49 +1,61 @@
 # qiskit-dla
 
-Checks whether a variational circuit is going to hit a barren plateau, before you train it.
+A barren plateau diagnostic for Qiskit. It predicts how large a variational circuit's gradients will be before you train it, and then checks that prediction against measured gradients.
 
-You give it a parameterized Qiskit circuit, an input state and an observable. It finds the circuit's dynamical Lie algebra (DLA), uses the formula from [Ragone et al.](https://arxiv.org/abs/2309.09342) to predict the gradient variance, and then compares that with gradients it actually samples.
+## The problem
 
-This is a QAMP 2026 project ([issue #11](https://github.com/qiskit-advocate/qamp-2026/issues/11)). Saksham Hassanandani does the math-to-code side, Ilya does implementation, and Jorge Martinez (IBM) is our mentor. Still early.
+Variational quantum algorithms train a parameterized circuit by following the gradient of a loss. For many circuits that gradient shrinks exponentially as you add qubits. This is a barren plateau, and once you're on one, training needs an exponential number of shots to make progress.
 
-## How it works
+For years, knowing whether a given circuit had this problem meant matching it to one of many separate results about expressivity, entanglement, locality or noise. [Ragone et al.](https://arxiv.org/abs/2309.09342) and, independently, [Fontana et al.](https://arxiv.org/abs/2309.07902) replaced that patchwork with one exact formula. As far as we know, nothing in the Qiskit ecosystem lets you apply it to a circuit directly. That's what this project builds.
 
-Start with the circuit's generators and keep taking commutators until you stop getting anything new. What you end up with is the DLA, $\mathfrak{g}$. It breaks into simple pieces $\mathfrak{g}_j$. If the state $\rho$ or the observable $O$ is in $i\mathfrak{g}$ and the circuit is deep enough, then
+## The idea
+
+Take the circuit's generators $H_1, \dots, H_K$ and keep taking commutators until nothing new appears. The result is the circuit's dynamical Lie algebra (DLA), $\mathfrak{g}$. It describes every direction a deep circuit built from those gates can move in, and it splits into simple pieces $\mathfrak{g}_j$ plus a center.
+
+If the input state $\rho$ or the observable $O$ lies in $i\mathfrak{g}$, and the circuit is deep enough, the loss $\ell(\theta) = \mathrm{Tr}[U(\theta)\rho U(\theta)^\dagger O]$ has variance
 
 $$\mathrm{Var}_\theta[\ell] = \sum_j \frac{P_{\mathfrak{g}_j}(\rho)\,P_{\mathfrak{g}_j}(O)}{\dim \mathfrak{g}_j}$$
 
-$P_{\mathfrak{g}_j}$ is the purity: how much of $\rho$ (or $O$) lies inside that piece. A big DLA gives a small variance, and that's a barren plateau.
+where the purity $P_{\mathfrak{g}_j}$ measures how much of $\rho$ or $O$ lies inside that piece. So trainability comes down to two things you can work out without training: how big the DLA is, and how much of the state and observable sit inside it.
 
-## Steps
+- Exponentially large DLA, such as $\mathfrak{su}(2^n)$ for a generic hardware-efficient ansatz: barren plateau.
+- Polynomially large DLA, such as $\mathfrak{so}(2n)$ for matchgate circuits (dimension $n(2n-1)$): no barren plateau, unless the purities are themselves tiny.
 
-1. Get the generators out of a `QuantumCircuit` as `SparsePauliOp`s
-2. Find the DLA
-3. Compute the purities and the predicted variance
-4. Compare with sampled gradients from `EstimatorV2`, simulators first, small hardware runs later
+## What the tool does
 
-First goal: get $\mathfrak{so}(2n)$ with dimension 15, 28, 45 for matchgate circuits on 3, 4, 5 qubits, and $\mathfrak{su}(2^n)$ for a hardware-efficient ansatz.
+Given a parameterized `QuantumCircuit`, an initial state and an observable:
 
-## Why Qiskit, when PennyLane already has Lie closure?
+1. **Extract the generators** as `SparsePauliOp`s.
+2. **Find the DLA.** When every generator is a single Pauli string, the algebra's type and dimension can be read off from which generators anticommute, in polynomial time, without building the algebra. When generators are sums of Pauli strings (QAOA, or any layer sharing one parameter), we compute the closure numerically and stop early if the dimension grows exponentially.
+3. **Compute the purities** and the predicted variance.
+4. **Validate** against gradients sampled with `EstimatorV2` (parameter shift), on simulators and, for small circuits, on IBM hardware.
 
-PennyLane is organized around gradients. A circuit is a function you differentiate, you can ask a gate for its generator, and there's a `liealg` module with closure, structure constants, the center and Cartan decompositions.
+We test on four circuit families that cover both regimes: hardware-efficient ansätze, matchgate/free-fermion circuits, QAOA for Ising models, and symmetry-preserving ansätze.
 
-Qiskit is organized around running circuits on hardware: circuits, the transpiler, Sampler and Estimator. From my understanding there's no general way to ask a gate for its generator, and we haven't found a DLA package for it.
+## Roadmap
 
-So computing the DLA is not the new part. The new part is that you can point this at a Qiskit circuit you already wrote, get a variance prediction back, and see how it holds up against measured gradients on a simulator or a real backend. As far as we can tell, PennyLane's module stops at the algebra and doesn't do the variance prediction.
+- [ ] **First milestone:** Pauli-basis DLA plus the variance formula, checked against sampled gradients for at least three families at $n \le 6$ on a simulator. This includes recovering $\mathfrak{so}(2n)$ with dimension 15, 28, 45 for $n = 3, 4, 5$, and the exponential $\mathfrak{su}(2^n)$ case.
+- [ ] **Package:** general (non-Pauli) DLAs, purities, variance prediction and an exponential-growth warning, with tests and docs
+- [ ] **Tutorials:** DLA basics on small examples; the four families; prediction vs. sampled gradients, including a small hardware run
+- [ ] **Write-up (stretch):** predicted vs. measured variance at finite depth and under noise
 
-## Can we avoid computing the whole DLA?
+## Scope and limits
 
-Sometimes. Closure takes time polynomial in $\dim \mathfrak{g}$, and $\dim \mathfrak{g}$ can be $4^n$, so it's slowest exactly when the circuit has a barren plateau.
+**The formula has assumptions.** It needs a deep circuit, and $\rho$ or $O$ inside $i\mathfrak{g}$. Shallow circuits and noisy hardware can behave differently, which is why step 4 exists and why finite depth and noise are the main open questions here.
 
-If every generator is a single Pauli string, we can skip closure. These algebras are fully classified, and PauLie (`pip install paulie`) reads off the type and dimension from which generators anticommute, in polynomial time.
+**Trainable often means simulable.** Circuits with a small DLA can usually be simulated classically. A "no barren plateau" result from this tool is not a claim of quantum advantage, and the tool should say so.
 
-If the generators are sums of Pauli strings, like QAOA or any layer that shares one parameter, that shortcut doesn't apply. The DLA can also come out much smaller than the single-Pauli version would. Here we run closure numerically and stop early if the dimension keeps blowing up.
+**Related tools.** PennyLane has a `liealg` module for Lie closure, structure constants and Cartan decompositions. As far as we can tell it stops at the algebra and doesn't predict variance. This project is not a new way to compute a DLA. It takes a Qiskit circuit as written, returns a variance prediction, and tests it against the Qiskit primitives and IBM backends.
 
-Either way, the variance formula needs the purities and not just the dimension. So when the DLA is small we still need an actual basis.
+## Team
 
-## Worth knowing
+A [QAMP 2026](https://github.com/qiskit-advocate/qamp-2026/issues/11) project, November 2026 to February 2027.
 
-Circuits with a small DLA can usually be simulated classically too. So "no barren plateau" often comes with "no quantum advantage".
+- Saksham Hassanandani ([@Chamxgus](https://github.com/Chamxgus)): theory and math-to-code
+- Ilia: implementation
+- Jorge Martinez (IBM): mentor
+
+Built on the Qiskit SDK and Qiskit Aer. Status: early.
 
 ## Sources
 
@@ -58,7 +70,7 @@ Circuits with a small DLA can usually be simulated classically too. So "no barre
 | [PennyLane g-sim demo](https://pennylane.ai/demos/tutorial_liesim) / [paper](https://arxiv.org/abs/2308.01432) | Why a small DLA means classically simulable |
 | [Aguilar et al.](https://arxiv.org/abs/2408.00081) | Classification of DLAs made from Pauli strings |
 | [PauLie paper](https://arxiv.org/abs/2608.30771) / [code](https://github.com/QPauLie/PauLie) | Fast Pauli-string classification we can call |
-| [Fast numerical generation of Lie closure](https://arxiv.org/abs/2506.01120) | Stable closure that keeps operators sparse. Relevant to our Gram-Schmidt bug. |
+| [Fast numerical generation of Lie closure](https://arxiv.org/abs/2506.01120) | Stable closure that keeps operators sparse |
 | [Allcock et al.](https://arxiv.org/abs/2407.12587) | QAOA DLAs with known dimensions, good test cases |
 | [Cerezo et al.](https://arxiv.org/abs/2312.09121) | The "trainable usually means simulable" argument |
 | [DLAs cannot describe shallow QAOA](https://arxiv.org/abs/2608.04252) | Where the deep-circuit assumption breaks |
